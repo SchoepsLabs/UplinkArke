@@ -35,6 +35,7 @@ object Protocol {
         const val SERIAL_OPEN = "serial.open"
         const val SERIAL_CLOSE = "serial.close"
         const val SERIAL_WRITE = "serial.write"
+        const val SERIAL_ACK = "serial.ack"
         const val SERIAL_FLUSH = "serial.flush"
         const val SERIAL_SET_SIGNALS = "serial.setSignals"
         const val SERIAL_GET_SIGNALS = "serial.getSignals"
@@ -59,6 +60,7 @@ object Protocol {
         // File System Access, backed by the Storage Access Framework.
         const val FILE_PICK_SAVE = "file.pickSave"
         const val FILE_WRITE = "file.write"
+        const val FILE_ABORT_SAVE = "file.abortSave"
         const val FILE_END_SAVE = "file.endSave"
         const val FILE_PICK_OPEN = "file.pickOpen"
         const val FILE_READ = "file.read"

@@ -197,7 +197,7 @@
     try { worker = new NativeWorker(blob,options); }
     catch (error) { URL.revokeObjectURL(blob); return new NativeWorker(input,options); }
     const channel = new MessageChannel();
-    const ids = new Map(), byId = new Map(), owned = new Set(), opening = new Set();
+    const ids = new Map(), byId = new Map(), owned = new Map(), opening = new Set();
     let stopped = false, next = 0;
     function descriptor(port) {
       if (!ids.has(port)) { const id = ++next; ids.set(port,id); byId.set(id,port); }
@@ -211,13 +211,16 @@
     const onConnect = e => emit('connect',e), onDisconnect = e => emit('disconnect',e);
     serial.addEventListener('connect',onConnect);
     serial.addEventListener('disconnect',onDisconnect);
+    function owns(p) {
+      return owned.has(p) && owned.get(p) === p._session && p._open;
+    }
     function cleanup() {
       if (stopped) return; stopped = true;
       URL.revokeObjectURL(blob);
       serial.removeEventListener('connect',onConnect);
       serial.removeEventListener('disconnect',onDisconnect);
       channel.port1.close();
-      for (const p of owned) Promise.resolve(p.close()).catch(()=>{});
+      for (const p of owned.keys()) if (owns(p)) Promise.resolve(p.close()).catch(()=>{});
       owned.clear();
       g.removeEventListener('pagehide',cleanup);
     }
@@ -239,15 +242,15 @@
           if (!p || !(await serial.getPorts()).includes(p)) throw new DOMException('Port not authorized','NotAllowedError');
           if (stopped) return;
           if (m.op === 'open') {
-            if (owned.has(p) || opening.has(p)) throw new DOMException('Already open','InvalidStateError');
+            if (owns(p) || opening.has(p)) throw new DOMException('Already open','InvalidStateError');
             const opts = {...a.options};
             opening.add(p);
             try { await p.open(opts); } finally { opening.delete(p); }
             if (stopped) { await p.close(); return; }
-            owned.add(p);
+            owned.set(p, p._session);
             result={readable:p.readable,writable:p.writable}; transfer=[result.readable,result.writable];
           } else {
-            if (!owned.has(p)) throw new DOMException('Port not opened by this worker','InvalidStateError');
+            if (!owns(p)) throw new DOMException('Port not opened by this worker','InvalidStateError');
             if (m.op==='close') { await p.close(); owned.delete(p); }
             else if (m.op==='setSignals') await p.setSignals(a.signals);
             else if (m.op==='getSignals') result=await p.getSignals();
@@ -257,7 +260,7 @@
         if (!stopped) channel.port1.postMessage({id:m.id,ok:true,result},transfer);
       } catch(e) {
         if (m.op==='open' && transfer.length) {
-          const p=byId.get(a.id); if (owned.delete(p)) await Promise.resolve(p.close()).catch(()=>{});
+          const p=byId.get(a.id); if (owns(p) && owned.delete(p)) await Promise.resolve(p.close()).catch(()=>{});
         }
         if (!stopped) channel.port1.postMessage({id:m.id,ok:false,name:e.name,message:e.message});
       }

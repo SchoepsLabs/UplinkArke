@@ -20,7 +20,7 @@ android {
         applicationId = "com.trustedconfigurator.browser"
         minSdk = 24
         targetSdk = 34
-        versionCode = 11
+        versionCode = 12
         versionName = "1.9"
     }
 
@@ -52,7 +52,7 @@ android {
         }
         create("beta") {
             applicationIdSuffix = ".beta"
-            versionNameSuffix = "-beta.2"
+            versionNameSuffix = "-beta.3"
             isDebuggable = false
             isMinifyEnabled = false
             resValue("string", "app_name", "UplinkArke Beta")

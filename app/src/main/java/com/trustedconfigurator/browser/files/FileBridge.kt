@@ -6,7 +6,6 @@ import android.provider.OpenableColumns
 import com.trustedconfigurator.browser.usb.TransferKind
 import com.trustedconfigurator.browser.usb.TransferLog
 import java.io.InputStream
-import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -35,8 +34,8 @@ class FileBridge(context: Context, private val picker: FilePicker) {
     private val counter = AtomicLong(0)
 
     private val saveTargets = ConcurrentHashMap<String, Uri>()
-    private val writers = ConcurrentHashMap<String, OutputStream>()
-    private val bytesWritten = ConcurrentHashMap<String, Long>()
+    private val cache = context.applicationContext.cacheDir
+    private val writers = ConcurrentHashMap<String, StagedSave>()
     private val readers = ConcurrentHashMap<String, ReadSession>()
 
     /** An open read, with its stream and position kept between chunk requests. */
@@ -69,38 +68,36 @@ class FileBridge(context: Context, private val picker: FilePicker) {
         return SaveTarget(token, name)
     }
 
-    /**
-     * Appends to the file behind [token], opening the stream on first use.
-     *
-     * Lazy so that a page which calls `createWritable()` a second time on the
-     * same handle — which Betaflight does, once for a plain write and again for
-     * a streaming one — gets a fresh truncating stream rather than an error.
-     */
+    @Synchronized
     fun write(token: String, bytes: ByteArray) {
-        val stream = writers.getOrPut(token) {
-            val uri = saveTargets[token] ?: throw FileBridgeException("Unknown file token")
-            (resolver.openOutputStream(uri, "wt") ?: throw FileBridgeException("Could not open the file for writing"))
-                .buffered()
-        }
-        stream.write(bytes)
-        bytesWritten[token] = (bytesWritten[token] ?: 0L) + bytes.size
+        if (!saveTargets.containsKey(token)) throw FileBridgeException("Unknown file token")
+        writers.getOrPut(token) { StagedSave(cache) }.append(bytes)
+    }
+
+    @Synchronized
+    fun abortSave(token: String) {
+        writers.remove(token)?.close()
     }
 
     fun endSave(token: String) {
-        var written = 0L
-        writers.remove(token)?.let { stream ->
-            runCatching { stream.flush() }
-            runCatching { stream.close() }
-            written = bytesWritten.remove(token) ?: 0L
+        // Detach before copying so a slow provider cannot block UI teardown.
+        val (uri, stage) = synchronized(this) {
+            val target = saveTargets[token] ?: throw FileBridgeException("Unknown file token")
+            target to (writers.remove(token) ?: StagedSave(cache))
         }
-        TransferLog.record(
-            TransferKind.EVENT,
-            "-",
-            saveTargets[token]?.let { displayNameOf(it) } ?: token,
-            "Save complete",
-            written.toInt(),
-        )
-        // The uri is retained so a later write re-opens the same document.
+        val written = try {
+            stage.use {
+                it.commit {
+                    resolver.openOutputStream(uri, "wt")
+                        ?: throw FileBridgeException("Could not open the file for writing")
+                }
+            }
+        } catch (e: Exception) {
+            TransferLog.record(TransferKind.ERROR, "-", token, "Save failed: " + e.message)
+            throw e
+        }
+        TransferLog.record(TransferKind.EVENT, "-", displayNameOf(uri) ?: token,
+            "Save complete", written.toInt())
     }
 
     /** Opens a file picker and registers the result for reading. */
@@ -155,7 +152,7 @@ class FileBridge(context: Context, private val picker: FilePicker) {
 
     @Synchronized
     fun closeAll() {
-        writers.keys.toList().forEach(::endSave)
+        writers.keys.toList().forEach { runCatching { abortSave(it) } }
         saveTargets.clear()
         readers.values.forEach { it.close() }
         readers.clear()

@@ -126,6 +126,13 @@ class ConfiguratorBridge(
         Protocol.Op.SERIAL_OPEN -> serialOpen(origin, request.args)
         Protocol.Op.SERIAL_CLOSE -> serialClose(origin, request.args)
         Protocol.Op.SERIAL_WRITE -> serialWrite(origin, request.args)
+        Protocol.Op.SERIAL_ACK -> {
+            val args = request.args
+            serialSessions[sessionKey(origin, args.getString("handle"))]
+                ?.takeIf { it.token == args.optLong("session") }
+                ?.window?.acknowledge(args.optLong("sequence"))
+            JSONObject()
+        }
         Protocol.Op.SERIAL_FLUSH -> JSONObject()
         Protocol.Op.SERIAL_SET_SIGNALS -> serialSetSignals(origin, request.args)
         Protocol.Op.SERIAL_GET_SIGNALS -> serialGetSignals(origin, request.args)
@@ -187,6 +194,11 @@ class ConfiguratorBridge(
 
         Protocol.Op.FILE_WRITE -> {
             files.write(request.args.getString("token"), Base64Codec.decode(request.args.optString("data", "")))
+            JSONObject()
+        }
+
+        Protocol.Op.FILE_ABORT_SAVE -> {
+            files.abortSave(request.args.getString("token"))
             JSONObject()
         }
 
@@ -270,8 +282,8 @@ class ConfiguratorBridge(
         val connection = hub.openConnection(device)
             ?: throw BridgeException(BridgeErrorName.NETWORK, "Could not open ${hub.describe(device)}")
 
-        val session = SerialSession(handle, origin, device, connection)
         val token = args.optLong("session")
+        val session = SerialSession(handle, token, origin = origin, device = device, connection = connection)
         if (serialSessions.putIfAbsent(key, session) != null) {
             connection.close()
             throw BridgeException(BridgeErrorName.INVALID_STATE, "The port is already open")
@@ -286,7 +298,7 @@ class ConfiguratorBridge(
                     if (serialSessions.remove(key, session)) {
                         session.close()
                         postEvent(origin, Protocol.event(Protocol.Event.SERIAL_ERROR,
-                            mapOf("handle" to handle, "session" to token)))
+                            mapOf("handle" to handle, "session" to token, "overflow" to session.window.overflow)))
                     }
                 },
             ) { chunk ->
@@ -294,7 +306,8 @@ class ConfiguratorBridge(
                     origin,
                     Protocol.event(
                         Protocol.Event.SERIAL_DATA,
-                        mapOf("handle" to handle, "session" to token, "data" to Base64Codec.encode(chunk)),
+                        mapOf("handle" to handle, "session" to token, "sequence" to session.window.sent,
+                            "data" to Base64Codec.encode(chunk)),
                     ),
                 )
             }
@@ -308,7 +321,10 @@ class ConfiguratorBridge(
     }
 
     private fun serialClose(origin: String, args: JSONObject): JSONObject {
-        serialSessions.remove(sessionKey(origin, args.getString("handle")))?.close()
+        val key = sessionKey(origin, args.getString("handle"))
+        val current = serialSessions[key]
+        if (current != null && (!args.has("session") || current.token == args.optLong("session")) &&
+            serialSessions.remove(key, current)) current.close()
         return JSONObject()
     }
 

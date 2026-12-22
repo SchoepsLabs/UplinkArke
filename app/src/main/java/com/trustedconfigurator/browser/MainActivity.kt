@@ -781,6 +781,7 @@ class MainActivity : AppCompatActivity(), DevicePicker, FilePicker {
             // The previous document's reply channels die with it; using one
             // afterwards crashes the WebView natively.
             bridge.forgetProxies()
+            files.closeAll()
             setChromeExpanded(true)
             currentOrigin = OriginPolicy.normalize(url)
             binding.addressBar.setText(url)

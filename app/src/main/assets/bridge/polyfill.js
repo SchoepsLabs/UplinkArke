@@ -237,6 +237,14 @@
             if (this._open || this._opening) {
                 return Promise.reject(domError("InvalidStateError", "The port is already open"));
             }
+            const size = opts.bufferSize === undefined ? 65536 : opts.bufferSize;
+            if (!Number.isSafeInteger(size) || size < 1 || size > 16 * 1024 * 1024) {
+                return Promise.reject(new TypeError("bufferSize must be between 1 and 16777216 bytes"));
+            }
+            if (opts.flowControl && opts.flowControl !== "none") {
+                return Promise.reject(domError("NotSupportedError", "Hardware flow control is unavailable"));
+            }
+            this._bufferSize = size;
             this._opening = true;
             this._session = ++nextSession;
             this._readFailure = null;
@@ -248,7 +256,7 @@
                 dataBits: opts.dataBits === undefined ? 8 : opts.dataBits,
                 stopBits: opts.stopBits === undefined ? 1 : opts.stopBits,
                 parity: opts.parity || "none",
-                bufferSize: opts.bufferSize === undefined ? 65536 : opts.bufferSize,
+                bufferSize: size,
                 flowControl: opts.flowControl || "none",
             }).then(() => {
                 if (this._readFailure) throw this._readFailure;
@@ -281,11 +289,18 @@
                     // Best effort: by now the port may already be gone.
                     return rpc("serial.flush", { handle: this._handle }).catch(() => {});
                 },
-            });
+            }, { highWaterMark: this._bufferSize, size: bytes => bytes.byteLength });
         }
 
         _pushData(bytes) {
             if (!this._readController) {
+                return;
+            }
+            if (bytes.byteLength > this._readController.desiredSize) {
+                this._readFailure = domError("BufferOverrunError", "Serial receive buffer exceeded");
+                this._open = false;
+                this._teardownStreams(this._readFailure);
+                rpc("serial.close", {handle: this._handle, session: this._session}).catch(() => {});
                 return;
             }
             try {
@@ -320,7 +335,7 @@
             }
             this._open = false;
             this._teardownStreams(null);
-            return rpc("serial.close", { handle: this._handle }).then(() => {});
+            return rpc("serial.close", { handle: this._handle, session: this._session }).then(() => {});
         }
 
         setSignals(signals) {
@@ -441,13 +456,19 @@
         const port = portsByHandle.get(message.handle);
         if (port && (message.session === undefined || message.session === port._session)) {
             port._pushData(decodeBase64(message.data));
+            if (message.sequence && message.sequence % 32 === 0) {
+                rpc("serial.ack", {handle: message.handle, session: message.session,
+                    sequence: message.sequence}).catch(() => {});
+            }
         }
     });
 
     onBridgeEvent("serial.error", (message) => {
         const port = portsByHandle.get(message.handle);
         if (!port || port._session !== message.session) return;
-        port._readFailure = domError("NetworkError", "USB read failed. Reconnect the device and reopen the port.");
+        port._readFailure = message.overflow
+            ? domError("BufferOverrunError", "WebView stopped consuming serial data")
+            : domError("NetworkError", "USB read failed. Reconnect the device and reopen the port.");
         port._open = false;
         port._teardownStreams(port._readFailure);
     });
@@ -790,42 +811,51 @@
     }
 
     class ConfiguratorWritableStream {
-        constructor(token) {
-            this._token = token;
-            this._closed = false;
+        constructor(handle) {
+            this._handle = handle;
+            this._token = handle._saveToken;
+            this._tail = Promise.resolve();
+            this._finished = null;
         }
 
-        async write(data) {
-            if (this._closed) {
-                throw domError("InvalidStateError", "The file has already been closed");
+        write(data) {
+            if (this._finished) {
+                return Promise.reject(domError("InvalidStateError", "The file has already been closed"));
             }
-            const bytes = await toBytes(data);
-            // Chunked so a multi-megabyte blackbox log never becomes one
-            // oversized bridge message.
-            for (let offset = 0; offset < bytes.length; offset += WRITE_CHUNK) {
-                await rpc("file.write", {
-                    token: this._token,
-                    data: encodeBase64(bytes.subarray(offset, offset + WRITE_CHUNK)),
-                });
+            this._tail = this._tail.then(async () => {
+                if (data && typeof data === "object" && !(data instanceof global.Blob) &&
+                    ("position" in data || ("type" in data && data.type !== "write"))) {
+                    throw domError("NotSupportedError", "Only sequential writes are supported");
+                }
+                const bytes = await toBytes(data);
+                for (let offset = 0; offset < bytes.length; offset += WRITE_CHUNK) {
+                    await rpc("file.write", {
+                        token: this._token,
+                        data: encodeBase64(bytes.subarray(offset, offset + WRITE_CHUNK)),
+                    });
+                }
+            });
+            return this._tail;
+        }
+
+        _finish(commit) {
+            if (!this._finished) {
+                const discard = () => rpc("file.abortSave", { token: this._token });
+                this._finished = this._tail.then(
+                    () => commit ? rpc("file.endSave", { token: this._token }) : discard(),
+                    async error => {
+                        await discard();
+                        if (commit) throw error;
+                    },
+                ).finally(() => { this._handle._writing = false; });
             }
+            return this._finished;
         }
 
-        async close() {
-            if (this._closed) {
-                return;
-            }
-            this._closed = true;
-            await rpc("file.endSave", { token: this._token });
-        }
-
-        async abort() {
-            return this.close();
-        }
-
-        // Not supported by the streaming SAF writer; present so feature checks
-        // and stray calls do not throw.
-        async seek() {}
-        async truncate() {}
+        close() { return this._finish(true); }
+        abort() { return this._finish(false); }
+        seek(position) { return this.write({type: "seek", position}); }
+        truncate(size) { return this.write({type: "truncate", size}); }
     }
 
     class ConfiguratorFileHandle {
@@ -851,7 +881,9 @@
             if (!this._saveToken) {
                 throw domError("NotAllowedError", "This file was opened for reading");
             }
-            return new ConfiguratorWritableStream(this._saveToken);
+            if (this._writing) throw domError("InvalidStateError", "A writer is already active");
+            this._writing = true;
+            return new ConfiguratorWritableStream(this);
         }
 
         async getFile() {

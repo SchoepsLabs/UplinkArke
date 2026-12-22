@@ -13,6 +13,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class SerialSession(
     val handle: String,
+    val token: Long,
+    val window: ReceiveWindow = ReceiveWindow(),
     val origin: String,
     val device: UsbDevice,
     private val connection: UsbDeviceConnection,
@@ -73,6 +75,10 @@ class SerialSession(
                     "serial read",
                     count,
                 )
+                if (!window.reserve()) {
+                    if (running.get()) onError()
+                    break
+                }
                 onData(chunk)
             }
         }

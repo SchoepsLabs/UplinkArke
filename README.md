@@ -10,9 +10,9 @@
 
 **UplinkArke is the new name for WebSerial USB.** Connect your Android phone to USB hardware from trusted web apps. Use FPV configurators in the field or try a serial console with an Arduino or ESP32 at the bench.
 
-[Download stable v1.8 (WebSerial USB)](https://github.com/SchoepsLabs/UplinkArke/releases/latest) · [Try UplinkArke 1.9 beta 2](https://github.com/SchoepsLabs/UplinkArke/releases/tag/v1.9-beta.2) · [Compatibility and testing](docs/compatibility.md)
+[Download stable v1.8 (WebSerial USB)](https://github.com/SchoepsLabs/UplinkArke/releases/latest) · [Try UplinkArke 1.9 beta 3](https://github.com/SchoepsLabs/UplinkArke/releases/tag/v1.9-beta.3) · [Compatibility and testing](docs/compatibility.md)
 
-UplinkArke Beta installs alongside stable. If you installed WebSerial USB Beta 1, install Beta 2 over it to keep your sites and permissions.
+UplinkArke Beta installs alongside stable. Install Beta 3 over Beta 1 or 2 to keep your sites and permissions.
 
 The Android **WebView** has neither **Web Serial** nor **WebUSB**. This is a
 browser that implements both on top of the Android USB Host API and hands them
@@ -234,7 +234,7 @@ swapped and put the carry bit in the wrong field.
 
 ## Build
 
-For the test channel, check out `v1.9-beta.2` and run `./gradlew testBetaUnitTest assembleBeta lintBeta`. This builds an unsigned beta APK. Official test builds use a separate signing key.
+For the test channel, check out `v1.9-beta.3` and run `./gradlew testBetaUnitTest assembleBeta lintBeta`. This builds an unsigned beta APK. Official test builds use a separate signing key.
 
 ```bash
 ./gradlew assembleDebug          # app/build/outputs/apk/debug/
@@ -391,7 +391,16 @@ The interception patches `HTMLAnchorElement.prototype.click` rather than only
 listening for click events, because a page is free to build an anchor and click
 it without ever inserting it into the document — a listener would miss those.
 Writes are streamed and chunked so a multi-megabyte blackbox log never becomes
-one oversized bridge message.
+one oversized bridge message. Beta 3 stages sequential exports in private
+temporary storage until close. Allow enough space for the staged file and
+the final copy. Cancelling can leave an empty picker document. The provider
+may leave a partial file if the final copy fails. Positional writes, seek and
+truncate reject with NotSupportedError.
+
+Serial reads default to a 64 KiB queue per port. Set bufferSize in bytes
+(up to 16 MiB). The bridge also caps outstanding deliveries at 256 chunks.
+A stalled reader can receive BufferOverrunError and must reopen the port.
+Hardware flow control requests reject with NotSupportedError.
 
 ### Never expose native USB to untrusted sites
 
